@@ -9,8 +9,8 @@ workflow — and the shell scripts they call. `CONTEXT.md` holds its vocabulary.
 ## Non-negotiable project rules
 
 - **The deliverable is prose an agent reads.** `scripts/lint.sh` is the shape
-  check and `tests/` the behaviour tests for the two shell scripts; CI runs all
-  of them on every PR. Run the lint before opening one.
+  check and `tests/` the behaviour tests for its shell scripts; CI runs both on
+  every PR. Run the lint before opening one.
 - **Dependencies run one way.** A piece here may name a kit piece as `kit:`. A
   piece of this plugin is always named `maintenance:`, and the lint fails one
   spelled `kit:`. Nothing in claude-kit names a piece here.

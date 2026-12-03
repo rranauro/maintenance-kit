@@ -1,6 +1,6 @@
 {
   "name": "maintenance",
-  "description": "Periodic repo-maintenance passes for Claude Code: memory triage, spec pruning, argument pages, and an opt-in Rails quality-gates hook.",
+  "description": "Periodic repo-maintenance passes for Claude Code, installed alongside claude-kit. The README lists what it carries.",
   "author": {
     "name": "Ron Ranauro"
   },

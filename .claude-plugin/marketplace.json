@@ -1,14 +1,14 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "maintenance-kit",
-  "description": "Periodic repo-maintenance passes for Claude Code, installed alongside claude-kit: memory triage, spec pruning, and argument pages.",
+  "description": "Periodic repo-maintenance passes for Claude Code, installed alongside claude-kit. The README lists what it carries.",
   "owner": {
     "name": "Ron Ranauro"
   },
   "plugins": [
     {
       "name": "maintenance",
-      "description": "Periodic repo-maintenance passes. /maintenance:triage-memory-run audits a project's auto-memory; /maintenance:prune-specs finds and proves the RSpec examples a suite can lose or skip; maintenance:argument-pages builds an evidence page for one technical position. Ships an opt-in PreToolUse hook that holds Rails commits to RuboCop and Brakeman, registered per project.",
+      "description": "Periodic repo-maintenance passes for Claude Code, installed alongside claude-kit. The README lists what it carries.",
       "author": {
         "name": "Ron Ranauro"
       },

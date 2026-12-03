@@ -13,8 +13,8 @@ jobs:
       # The checks live in scripts/lint.sh rather than inline here, so a
       # contributor can run exactly what CI runs before pushing.
       - run: ./scripts/lint.sh
-      # Separate steps, not appended to lint.sh: these build throwaway
+      # A separate step, not appended to lint.sh: the tests build throwaway
       # repositories per case, and the shape checks above are worth keeping fast
-      # enough to run before every push.
-      - run: ./tests/rails-quality-gates.sh
-      - run: ./tests/audit-review-records.sh
+      # enough to run before every push. Every script in tests/ runs, so a new
+      # one cannot be left out of CI by forgetting to list it.
+      - run: for t in tests/*.sh; do echo "==> $t"; "$t"; done

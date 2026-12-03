@@ -28,9 +28,9 @@ plugin declares no version, so an install tracks the commit and every merge to
 
 ## Working on it
 
-`scripts/lint.sh` checks the shape of every piece; `tests/` holds the behaviour
-tests for the hook and the review-record audit script. CI runs all three on
-every pull request.
+`scripts/lint.sh` checks the shape of every piece, and `tests/` holds the
+behaviour tests for the plugin's shell scripts. CI runs the lint and every
+script in `tests/` on each pull request.
 
 ## License
 
