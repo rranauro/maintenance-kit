@@ -350,6 +350,78 @@ STUB_FAIL="rubocop" hook "git commit -m \"unbalanced"
 assert_eq "$STATUS" 2 "an unparseable commit falls back to being gated"
 end_sandbox
 
+new_sandbox "an attached -C is followed"
+gated_gemfile .
+stage app/models/user.rb
+STUB_FAIL="rubocop" hook_from "$SANDBOX" "git -Crepo commit -m 'Add user'"
+assert_eq "$STATUS" 2 "git -Crepo commit is gated in repo"
+end_sandbox
+
+new_sandbox "--git-dir and --work-tree choose the repository"
+gated_gemfile .
+stage app/models/user.rb
+STUB_FAIL="rubocop" hook_from "$SANDBOX" "git --git-dir=repo/.git --work-tree repo commit -m 'Add user'"
+assert_eq "$STATUS" 2 "the commit is gated in the repository they name"
+end_sandbox
+
+new_sandbox "a commit on a later line is gated"
+gated_gemfile .
+stage app/models/user.rb
+STUB_FAIL="rubocop" hook "git status
+git commit -m 'Add user'"
+assert_eq "$STATUS" 2 "a newline separates commands"
+end_sandbox
+
+new_sandbox "a newline inside a quoted message is not a separator"
+gated_gemfile .
+stage app/models/user.rb
+STUB_FAIL="rubocop" hook "git commit -m 'Add user
+
+git status'"
+assert_eq "$STATUS" 2 "the commit is still found"
+end_sandbox
+
+new_sandbox "~ and variables in a path are expanded"
+gated_gemfile .
+stage app/models/user.rb
+STUB_FAIL="rubocop" HOME="$SANDBOX" hook_from / "git -C ~/repo commit -m 'Add user'"
+assert_eq "$STATUS" 2 "~ resolves to HOME"
+STUB_FAIL="rubocop" REPO_DIR="$REPO" hook_from / 'cd "$REPO_DIR" && git commit -m x'
+assert_eq "$STATUS" 2 "a variable resolves from the environment"
+end_sandbox
+
+new_sandbox "every commit in the command is gated"
+gated_gemfile .
+mkdir -p "$SANDBOX/docs"; git init -q "$SANDBOX/docs"
+stage app/models/user.rb
+STUB_FAIL="rubocop" hook_from "$SANDBOX" "git -C docs commit -m d && git -C repo commit -m r"
+assert_eq "$STATUS" 2 "the second commit's offense blocks the call"
+end_sandbox
+
+new_sandbox "a cd that may not have run does not move the commit"
+gated_gemfile .
+stage app/models/user.rb
+STUB_FAIL="rubocop" hook "cd /nonexistent || git commit -m 'Add user'"
+assert_eq "$STATUS" 2 "after ||, the commit runs where the call stands"
+STUB_FAIL="rubocop" hook "(cd /tmp; true); git commit -m 'Add user'"
+assert_eq "$STATUS" 2 "a subshell's cd does not outlive it"
+end_sandbox
+
+new_sandbox "cd -- dir is a cd"
+gated_gemfile .
+stage app/models/user.rb
+STUB_FAIL="rubocop" hook_from "$SANDBOX" "cd -- repo && git commit -m 'Add user'"
+assert_eq "$STATUS" 2 "the commit is gated in repo"
+end_sandbox
+
+new_sandbox "a directory that cannot be entered is said, not silently passed"
+gated_gemfile .
+stage app/models/user.rb
+hook "git -C /nonexistent commit -m x"
+assert_eq "$STATUS" 0 "git itself will fail there, so the call is not blocked"
+assert_has "$(notice)" "/nonexistent" "but the person is told the gate did not run"
+end_sandbox
+
 # ========================================================================
 # AC · The gates judge what the commit contains, or refuse when staged and
 #      working-tree Ruby differ — without discarding unstaged changes.
@@ -407,6 +479,17 @@ git -C "$REPO" commit -qm other --only lib/other.rb
 echo "# unstaged" >> "$REPO/lib/user.rb"
 hook "git commit -m all"
 assert_eq "$STATUS" 2 "the partially staged file is still refused"
+end_sandbox
+
+new_sandbox "values that only look like -a are not -a"
+gated_gemfile .
+stage lib/user.rb lib/other.rb
+git -C "$REPO" commit -qm other --only lib/other.rb
+echo "# unstaged" >> "$REPO/lib/user.rb"
+for cmd in "git commit -uall -m x" "git commit -qm '-a'" "git commit -S -m x"; do
+  hook "$cmd"
+  assert_eq "$STATUS" 2 "'$cmd' still refuses the partly staged file"
+done
 end_sandbox
 
 new_sandbox "an unstaged edit outside what is gated does not block"

@@ -25,6 +25,12 @@ set -u
 
 INPUT=$(cat)
 
+# A systemMessage is what reaches the person; plain stdout on exit 0 only
+# reaches the transcript view.
+say_notice() {
+  NOTICE="$NOTICE" python3 -c 'import json, os; print(json.dumps({"systemMessage": os.environ["NOTICE"]}))'
+}
+
 # Extract the Bash command, but only for `git commit` calls. Also filters out the
 # hook's own remediation commits: without this, the "Fix rubocop offenses" commit
 # Claude makes in response to a block would re-enter the gate and loop.
@@ -32,10 +38,13 @@ INPUT=$(cat)
 # A commit is found by reading the command as a shell would, not by pattern:
 # Git's global options sit between `git` and `commit` (`git -C web commit`,
 # `git -c k=v commit`), and a pattern either misses those or matches
-# `git commit-tree` and `echo git commit`. Prints the directory the commit runs
-# in — the Bash call's, moved by any `cd` before it and each -C — then a tab,
-# then `all` where `-a` puts the tree's tracked edits into the commit.
-TARGET=$(INPUT="$INPUT" python3 - <<'PY'
+# `git commit-tree` and `echo git commit`. Prints one line per commit in the
+# command: the directory it runs in — the Bash call's, moved by any `cd` that
+# runs before it in the same shell, and by each -C — then, split by
+# \x1f (a tab would collapse empty fields in `read`), `all`
+# where `-a` puts the tree's tracked edits into the commit, and any
+# --git-dir and --work-tree it names.
+TARGETS=$(INPUT="$INPUT" python3 - <<'PY'
 import json, os, re, shlex, sys
 d = json.loads(os.environ.get("INPUT") or "{}")
 if d.get("tool_name") != "Bash":
@@ -50,12 +59,17 @@ if re.search(r'Fix (rubocop offenses|brakeman security warnings)', cmd):
     sys.exit(0)
 
 # Options that take their value as the next word: git's global ones, and
-# commit's own.
+# commit's own. In a cluster, -m -F -C -c -t take the rest as their value, or
+# the next word when they end it; -u and -S take an optional attached value.
 GLOBAL_ARG = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
 COMMIT_ARG = {"-m", "-F", "-C", "-c", "-t", "--message", "--file",
               "--reuse-message", "--reedit-message", "--template", "--author",
               "--date", "--fixup", "--squash", "--trailer", "--cleanup"}
 ASSIGNMENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
+
+def path(here, p):
+    """A path word as the shell would hand it over, taken relative to here."""
+    return os.path.join(here, os.path.expandvars(os.path.expanduser(p)))
 
 def commits_all(args):
     """Whether commit's arguments include -a, alone or in a cluster like -am."""
@@ -68,61 +82,96 @@ def commits_all(args):
             i += 2
             continue
         if a.startswith("-") and not a.startswith("--"):
-            for ch in a[1:]:
+            for k, ch in enumerate(a[1:], 2):
                 if ch == "a":
                     return True
+                if ch in "uS":
+                    break
                 if ch in "mFCct":
-                    break  # the rest of the cluster is this option's value
+                    i += k == len(a)  # ends the cluster: the value is next
+                    break
         i += 1
     return False
 
 def commit_target(words, here):
-    """(directory, all) for a `git … commit`, or None if it is not one."""
+    """The fields of a `git … commit`, or None if it is not one."""
     while words and ASSIGNMENT.match(words[0]):
         words = words[1:]
     if not words or os.path.basename(words[0]) != "git":
         return None
+    git_dir = work_tree = ""
     i = 1
     while i < len(words) and words[i].startswith("-"):
-        if words[i] == "-C" and i + 1 < len(words):
-            here = os.path.join(here, words[i + 1])
-        i += 2 if words[i] in GLOBAL_ARG else 1
-    if i < len(words) and words[i] == "commit":
-        return here, commits_all(words[i + 1:])
-    return None
+        w, nxt = words[i], words[i + 1] if i + 1 < len(words) else ""
+        if w == "-C":
+            here = path(here, nxt)
+        elif w.startswith("-C"):
+            here = path(here, w[2:])
+        elif w in ("--git-dir", "--work-tree"):
+            git_dir, work_tree = (nxt, work_tree) if w == "--git-dir" else (git_dir, nxt)
+        elif w.startswith(("--git-dir=", "--work-tree=")):
+            k, v = w.split("=", 1)
+            git_dir, work_tree = (v, work_tree) if k == "--git-dir" else (git_dir, v)
+        i += 2 if w in GLOBAL_ARG else 1
+    if i >= len(words) or words[i] != "commit":
+        return None
+    return [here, "all" if commits_all(words[i + 1:]) else "",
+            # Absolute: the gate moves to the repository root before using them.
+            os.path.abspath(path(here, git_dir)) if git_dir else "",
+            os.path.abspath(path(here, work_tree)) if work_tree else ""]
 
 try:
-    lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars="();<>|&\n")
+    lex.whitespace = " \t\r"  # an unquoted newline separates commands
     lex.whitespace_split = True
     tokens = list(lex)
 except ValueError:
     # Unbalanced quotes: gate on the old pattern rather than not at all.
     if re.search(r'\bgit\s+commit\b', cmd):
-        print(base + "\t")
+        print(base + "\x1f\x1f\x1f")
     sys.exit(0)
 
-words, skip = [], False
+words, skip, scopes = [], False, []
 for t in tokens + [";"]:
     if skip:
         skip = False
     elif t and set(t) <= set("<>"):
         skip = True  # a redirection and its target are not arguments
-    elif t and set(t) <= set("();|&"):
+    elif t and set(t) <= set("();|&\n"):
         found = commit_target(words, base)
         if found:
-            print(found[0] + "\t" + ("all" if found[1] else ""))
-            break
-        if len(words) == 2 and words[0] == "cd" and t != "|":
-            base = os.path.join(base, words[1])
+            print("\x1f".join(found))
+        elif words[:1] == ["cd"]:
+            args = words[1:2] == ["--"] and words[2:] or words[1:]
+            # Only a cd the next command is sure to follow moves it: not one
+            # that may have failed (||), nor one run in a pipe or background.
+            if len(args) == 1 and set(t.strip("()")) <= set(";\n&") and "&" not in t.replace("&&", ""):
+                base = path(base, args[0])
+        for ch in t:  # a subshell's cd does not outlive it
+            if ch == "(":
+                scopes.append(base)
+            elif ch == ")" and scopes:
+                base = scopes.pop()
         words = []
     else:
         words.append(t)
 PY
 )
 
-[ -n "$TARGET" ] || exit 0
-ALL="${TARGET##*	}"
-cd "${TARGET%	*}" 2>/dev/null || exit 0
+[ -n "$TARGETS" ] || exit 0
+
+# Everything below gates one commit target, in a subshell so its exits end
+# only that target's run. Its stdout is a notice, its stderr a block.
+gate() {
+IFS=$'\x1f' read -r DIR ALL GIT_DIR_OPT WORK_TREE_OPT <<EOF
+$1
+EOF
+[ -z "$GIT_DIR_OPT" ] || export GIT_DIR="$GIT_DIR_OPT"
+[ -z "$WORK_TREE_OPT" ] || export GIT_WORK_TREE="$WORK_TREE_OPT"
+if ! cd "$DIR" 2>/dev/null; then
+  NOTICE="Rails quality gates skipped: could not enter $DIR, where the commit would run." say_notice
+  exit 0
+fi
 
 ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 cd "$ROOT" || exit 0
@@ -181,11 +230,6 @@ EOF
 
 [ -n "$GATED$UNGATED" ] || exit 0
 
-# A systemMessage is what reaches the person; plain stdout on exit 0 only
-# reaches the transcript view.
-say_notice() {
-  NOTICE="$NOTICE" python3 -c 'import json, os; print(json.dumps({"systemMessage": os.environ["NOTICE"]}))'
-}
 
 if [ -n "${SKIP_RAILS_GATES:-}" ]; then
   NOTICE="Rails quality gates skipped: SKIP_RAILS_GATES is set, so RuboCop and Brakeman did not run on this commit."
@@ -307,3 +351,29 @@ change, the user can re-run with SKIP_RAILS_GATES=1 — ask before doing that
 rather than deciding it yourself.
 " >&2
 exit 2
+}
+
+# Every commit in the command is gated; one block blocks the call. Notices from
+# the others are carried along, each once.
+BLOCKS="" NOTICES="" TMP=$(mktemp -d) || exit 0
+while IFS= read -r target; do
+  [ -n "$target" ] || continue
+  ( gate "$target" ) >"$TMP/out" 2>"$TMP/err"
+  [ $? -eq 2 ] && BLOCKS+="$(cat "$TMP/err")
+"
+  NOTICES+="$(python3 -c 'import json,sys
+for l in sys.stdin:
+    l = l.strip()
+    if l: print(json.loads(l).get("systemMessage", ""))' <"$TMP/out")
+"
+done <<EOF
+$TARGETS
+EOF
+rm -rf "$TMP"
+NOTICE=$(printf '%s' "$NOTICES" | sed '/^$/d' | awk '!seen[$0]++')
+if [ -n "$BLOCKS" ]; then
+  printf '%s' "$BLOCKS" >&2
+  exit 2
+fi
+[ -z "$NOTICE" ] || say_notice
+exit 0
