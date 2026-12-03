@@ -96,9 +96,14 @@ stage() { # path...
 
 # Runs the hook as Claude Code would on a Bash call. Sets STATUS, OUT, ERR.
 hook() { # command
+  hook_from "$REPO" "$1"
+}
+
+# The same, from a directory other than the repository the command names.
+hook_from() { # dir command
   local input
-  input="$(python3 -c 'import json,sys; print(json.dumps({"tool_name":"Bash","tool_input":{"command":sys.argv[1]}}))' "$1")"
-  OUT="$(cd "$REPO" && printf '%s' "$input" \
+  input="$(python3 -c 'import json,sys; print(json.dumps({"tool_name":"Bash","tool_input":{"command":sys.argv[1]}}))' "$2")"
+  OUT="$(cd "$1" && printf '%s' "$input" \
     | PATH="$SANDBOX/bin:$PATH" STUB_LOG="$LOG" bash "$HOOK" 2>"$SANDBOX/err")"
   STATUS=$?
   ERR="$(cat "$SANDBOX/err")"
@@ -263,6 +268,59 @@ gated_gemfile .
 stage app/models/user.rb
 SKIP_RAILS_GATES=1 hook "git status"
 assert_eq "$STATUS$OUT$ERR" "0" "nothing happens"
+end_sandbox
+
+# ========================================================================
+# AC · A `git commit` preceded by Git's global options is gated, against the
+#      repository the command actually targets.
+# ========================================================================
+
+new_sandbox "git -C <repo> commit is gated in that repository"
+gated_gemfile apps/web
+stage apps/web/app/models/user.rb
+STUB_FAIL="rubocop" hook_from "$SANDBOX" "git -C repo commit -m 'Add user'"
+assert_eq "$STATUS" 2 "the commit is blocked"
+assert_has "$(cat "$LOG")" "rubocop @ $REPO/apps/web : --force-exclusion app/models/user.rb" \
+  "RuboCop runs in the app of the repository -C names"
+end_sandbox
+
+new_sandbox "stacked -C options resolve as git resolves them"
+gated_gemfile .
+stage app/models/user.rb
+hook_from "$SANDBOX" "git -C . -C repo commit -m 'Add user'"
+assert_has "$(cat "$LOG")" "rubocop @ $REPO : --force-exclusion app/models/user.rb" \
+  "the second -C is taken relative to the first"
+end_sandbox
+
+new_sandbox "git -c key=value commit is gated"
+gated_gemfile .
+stage app/models/user.rb
+STUB_FAIL="rubocop" hook "git -c user.name=Test --no-pager commit -m 'Add user'"
+assert_eq "$STATUS" 2 "the commit is blocked"
+end_sandbox
+
+new_sandbox "a commit after other commands is gated"
+gated_gemfile .
+stage app/models/user.rb
+STUB_FAIL="rubocop" hook "git status && git -c core.hooksPath=/dev/null commit -m 'Add user'"
+assert_eq "$STATUS" 2 "the commit is blocked"
+end_sandbox
+
+new_sandbox "words that only look like a commit are not one"
+gated_gemfile .
+stage app/models/user.rb
+for cmd in "git commit-tree HEAD^{tree}" "git log --grep commit" "echo git commit" "git -C . status"; do
+  STUB_FAIL="rubocop" hook "$cmd"
+  assert_eq "$STATUS" 0 "'$cmd' is not gated"
+done
+assert_eq "$(cat "$LOG")" "" "and nothing ran"
+end_sandbox
+
+new_sandbox "a command the hook cannot parse is still gated"
+gated_gemfile .
+stage app/models/user.rb
+STUB_FAIL="rubocop" hook "git commit -m \"unbalanced"
+assert_eq "$STATUS" 2 "an unparseable commit falls back to being gated"
 end_sandbox
 
 # --- summary ------------------------------------------------------------

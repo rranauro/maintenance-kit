@@ -28,22 +28,76 @@ INPUT=$(cat)
 # Extract the Bash command, but only for `git commit` calls. Also filters out the
 # hook's own remediation commits: without this, the "Fix rubocop offenses" commit
 # Claude makes in response to a block would re-enter the gate and loop.
-CMD=$(INPUT="$INPUT" python3 - <<'PY'
-import json, os, re, sys
+#
+# A commit is found by reading the command as a shell would, not by pattern:
+# Git's global options sit between `git` and `commit` (`git -C web commit`,
+# `git -c k=v commit`), and a pattern either misses those or matches
+# `git commit-tree` and `echo git commit`. Prints "commit", then each -C
+# directory in order, so the repository is the one the command targets.
+TARGET=$(INPUT="$INPUT" python3 - <<'PY'
+import json, os, re, shlex, sys
 d = json.loads(os.environ.get("INPUT") or "{}")
 if d.get("tool_name") != "Bash":
     sys.exit(0)
 cmd = (d.get("tool_input") or {}).get("command", "") or ""
-if not re.search(r'\bgit\s+commit\b', cmd):
-    sys.exit(0)
 # Remediation commits this hook provoked — let them through.
 if re.search(r'Fix (rubocop offenses|brakeman security warnings)', cmd):
     sys.exit(0)
-print(cmd)
+
+# Global options that take their value as the next word.
+TAKES_ARG = {"-C", "-c", "--git-dir", "--work-tree", "--namespace",
+             "--super-prefix", "--config-env", "--exec-path", "--list-cmds"}
+ASSIGNMENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
+
+def commit_dirs(words):
+    """The -C directories of a `git … commit`, or None if it is not one."""
+    while words and ASSIGNMENT.match(words[0]):
+        words = words[1:]
+    if not words or os.path.basename(words[0]) != "git":
+        return None
+    dirs, i = [], 1
+    while i < len(words) and words[i].startswith("-"):
+        if words[i] == "-C" and i + 1 < len(words):
+            dirs.append(words[i + 1])
+        i += 2 if words[i] in TAKES_ARG else 1
+    return dirs if i < len(words) and words[i] == "commit" else None
+
+try:
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    tokens = list(lex)
+except ValueError:
+    # Unbalanced quotes: gate on the old pattern rather than not at all.
+    if re.search(r'\bgit\s+commit\b', cmd):
+        print("commit")
+    sys.exit(0)
+
+words, skip = [], False
+for t in tokens + [";"]:
+    if skip:
+        skip = False
+    elif t and set(t) <= set("<>"):
+        skip = True  # a redirection and its target are not arguments
+    elif t and set(t) <= set("();|&"):
+        dirs = commit_dirs(words)
+        if dirs is not None:
+            print("\n".join(["commit"] + dirs))
+            break
+        words = []
+    else:
+        words.append(t)
 PY
 )
 
-[ -n "$CMD" ] || exit 0
+[ -n "$TARGET" ] || exit 0
+
+# Each -C is taken relative to the one before it, as git takes them.
+while IFS= read -r dir; do
+  [ "$dir" = "commit" ] && continue
+  cd "$dir" 2>/dev/null || exit 0
+done <<EOF
+$TARGET
+EOF
 
 ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 cd "$ROOT" || exit 0
@@ -149,6 +203,7 @@ while IFS= read -r app; do
   done <<EOF
 $GATED
 EOF
+
 
   # --- RuboCop, scoped to what's being committed ------------------------------
   if ! RUBOCOP_OUT=$(cd "$app" && bundle exec rubocop --force-exclusion "${RB_FILES[@]}" 2>&1); then
