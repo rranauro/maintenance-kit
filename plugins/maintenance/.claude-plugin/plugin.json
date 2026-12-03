@@ -1,0 +1,8 @@
+{
+  "name": "maintenance",
+  "description": "Periodic repo-maintenance passes for Claude Code: memory triage, spec pruning, argument pages, and an opt-in Rails quality-gates hook.",
+  "author": {
+    "name": "Ron Ranauro"
+  },
+  "license": "MIT"
+}
