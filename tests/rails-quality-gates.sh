@@ -323,6 +323,45 @@ STUB_FAIL="rubocop" hook "git commit -m \"unbalanced"
 assert_eq "$STATUS" 2 "an unparseable commit falls back to being gated"
 end_sandbox
 
+# ========================================================================
+# AC · The gates judge what the commit contains, or refuse when staged and
+#      working-tree Ruby differ — without discarding unstaged changes.
+# ========================================================================
+
+new_sandbox "a partially staged Ruby file is refused, not judged"
+gated_gemfile .
+stage lib/user.rb
+echo "# unstaged edit" >> "$REPO/lib/user.rb"
+hook "git commit -m 'Add user'"
+assert_eq "$STATUS" 2 "the commit is blocked"
+assert_has "$ERR" "lib/user.rb" "the block names the file"
+assert_has "$ERR" "Unstaged edits" "and says why"
+assert_eq "$(cat "$LOG")" "" "no tool judged the working tree"
+assert_has "$(git -C "$REPO" diff)" "# unstaged edit" "the unstaged edit is kept"
+end_sandbox
+
+new_sandbox "an unstaged edit elsewhere in the app is refused when Brakeman runs"
+gated_gemfile .
+stage app/models/user.rb app/models/account.rb
+git -C "$REPO" commit -qm "accounts" --only app/models/account.rb
+echo "# unstaged edit" >> "$REPO/app/models/account.rb"
+hook "git commit -m 'Add user'"
+assert_eq "$STATUS" 2 "the commit is blocked"
+assert_has "$ERR" "app/models/account.rb" "the block names the unstaged file"
+assert_lacks "$(cat "$LOG")" "brakeman" "Brakeman did not judge the working tree"
+end_sandbox
+
+new_sandbox "an unstaged edit outside what is gated does not block"
+gated_gemfile .
+stage lib/user.rb lib/other.rb
+git -C "$REPO" commit -qm "other" --only lib/other.rb
+echo "# unstaged edit" >> "$REPO/lib/other.rb"
+echo "puts 1" > "$REPO/app_scratch.rb"
+hook "git commit -m 'Add user'"
+assert_eq "$STATUS" 0 "RuboCop alone, on a fully staged file, passes"
+assert_has "$(cat "$LOG")" "rubocop @ $REPO : --force-exclusion lib/user.rb" "and it ran"
+end_sandbox
+
 # --- summary ------------------------------------------------------------
 
 echo

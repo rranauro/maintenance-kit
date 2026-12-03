@@ -198,12 +198,39 @@ while IFS= read -r app; do
   # Never empty: every app listed here owns at least one row, which is what
   # keeps "${RB_FILES[@]}" clear of bash 3.2's `set -u` trap below.
   RB_FILES=()
+  STAGED=()
   while IFS='	' read -r dir f; do
-    [ "$dir" = "$app" ] && RB_FILES+=("${f#"$app"/}")
+    [ "$dir" = "$app" ] && RB_FILES+=("${f#"$app"/}") && STAGED+=("$f")
   done <<EOF
 $GATED
 EOF
 
+  # The list above is the commit's, but both tools read files from disk. Where
+  # what they would read has unstaged edits, they would judge content the
+  # commit does not contain — so refuse, and touch neither index nor tree.
+  # Brakeman reads the whole app, so when it runs every tracked Ruby file in
+  # the app counts; untracked files are in no commit, and counting them would
+  # block every commit made beside a scratch file.
+  BRAKEMAN=""
+  printf '%s\n' "${RB_FILES[@]}" | grep -q '^app/' && BRAKEMAN=1
+  if [ -n "$BRAKEMAN" ]; then
+    if [ "$app" = "." ]; then scope=('*.rb'); else scope=("$app/*.rb"); fi
+  else
+    scope=("${STAGED[@]}")
+  fi
+  UNSTAGED=$(git diff --name-only -- "${scope[@]}" 2>/dev/null)
+  if [ -n "$UNSTAGED" ]; then
+    FAILURES+="Unstaged edits to Ruby the gates would read${where}:
+
+$(printf '%s\n' "$UNSTAGED" | sed 's/^/  /')
+
+RuboCop and Brakeman read the working tree, so they would judge content this
+commit does not contain. Stage those edits with \`git add\`, or set them aside
+with \`git stash push --keep-index\`, then retry the commit.
+
+"
+    continue
+  fi
 
   # --- RuboCop, scoped to what's being committed ------------------------------
   if ! RUBOCOP_OUT=$(cd "$app" && bundle exec rubocop --force-exclusion "${RB_FILES[@]}" 2>&1); then
@@ -219,7 +246,7 @@ then decide the rest by hand — do not blanket-disable cops to get past this ga
 
   # --- Brakeman, whole app (it has no meaningful per-file mode) ---------------
   # Only worth running when the staged set touches this app's code.
-  if printf '%s\n' "${RB_FILES[@]}" | grep -q '^app/'; then
+  if [ -n "$BRAKEMAN" ]; then
     if ! BRAKEMAN_OUT=$(cd "$app" && bundle exec brakeman -q --no-pager --exit-on-warn 2>&1); then
       FAILURES+="Brakeman reported security warnings${where}:
 
