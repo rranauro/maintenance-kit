@@ -32,35 +32,64 @@ INPUT=$(cat)
 # A commit is found by reading the command as a shell would, not by pattern:
 # Git's global options sit between `git` and `commit` (`git -C web commit`,
 # `git -c k=v commit`), and a pattern either misses those or matches
-# `git commit-tree` and `echo git commit`. Prints "commit", then each -C
-# directory in order, so the repository is the one the command targets.
+# `git commit-tree` and `echo git commit`. Prints the directory the commit runs
+# in — the Bash call's, moved by any `cd` before it and each -C — then a tab,
+# then `all` where `-a` puts the tree's tracked edits into the commit.
 TARGET=$(INPUT="$INPUT" python3 - <<'PY'
 import json, os, re, shlex, sys
 d = json.loads(os.environ.get("INPUT") or "{}")
 if d.get("tool_name") != "Bash":
     sys.exit(0)
 cmd = (d.get("tool_input") or {}).get("command", "") or ""
+base = d.get("cwd") or "."
+# Most Bash calls are not commits; leave them before any parsing.
+if not (re.search(r'\bgit\b', cmd) and re.search(r'\bcommit\b', cmd)):
+    sys.exit(0)
 # Remediation commits this hook provoked — let them through.
 if re.search(r'Fix (rubocop offenses|brakeman security warnings)', cmd):
     sys.exit(0)
 
-# Global options that take their value as the next word.
-TAKES_ARG = {"-C", "-c", "--git-dir", "--work-tree", "--namespace",
-             "--super-prefix", "--config-env", "--exec-path", "--list-cmds"}
+# Options that take their value as the next word: git's global ones, and
+# commit's own.
+GLOBAL_ARG = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
+COMMIT_ARG = {"-m", "-F", "-C", "-c", "-t", "--message", "--file",
+              "--reuse-message", "--reedit-message", "--template", "--author",
+              "--date", "--fixup", "--squash", "--trailer", "--cleanup"}
 ASSIGNMENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
 
-def commit_dirs(words):
-    """The -C directories of a `git … commit`, or None if it is not one."""
+def commits_all(args):
+    """Whether commit's arguments include -a, alone or in a cluster like -am."""
+    i = 0
+    while i < len(args) and args[i] != "--":
+        a = args[i]
+        if a == "--all":
+            return True
+        if a in COMMIT_ARG:
+            i += 2
+            continue
+        if a.startswith("-") and not a.startswith("--"):
+            for ch in a[1:]:
+                if ch == "a":
+                    return True
+                if ch in "mFCct":
+                    break  # the rest of the cluster is this option's value
+        i += 1
+    return False
+
+def commit_target(words, here):
+    """(directory, all) for a `git … commit`, or None if it is not one."""
     while words and ASSIGNMENT.match(words[0]):
         words = words[1:]
     if not words or os.path.basename(words[0]) != "git":
         return None
-    dirs, i = [], 1
+    i = 1
     while i < len(words) and words[i].startswith("-"):
         if words[i] == "-C" and i + 1 < len(words):
-            dirs.append(words[i + 1])
-        i += 2 if words[i] in TAKES_ARG else 1
-    return dirs if i < len(words) and words[i] == "commit" else None
+            here = os.path.join(here, words[i + 1])
+        i += 2 if words[i] in GLOBAL_ARG else 1
+    if i < len(words) and words[i] == "commit":
+        return here, commits_all(words[i + 1:])
+    return None
 
 try:
     lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
@@ -69,7 +98,7 @@ try:
 except ValueError:
     # Unbalanced quotes: gate on the old pattern rather than not at all.
     if re.search(r'\bgit\s+commit\b', cmd):
-        print("commit")
+        print(base + "\t")
     sys.exit(0)
 
 words, skip = [], False
@@ -79,10 +108,12 @@ for t in tokens + [";"]:
     elif t and set(t) <= set("<>"):
         skip = True  # a redirection and its target are not arguments
     elif t and set(t) <= set("();|&"):
-        dirs = commit_dirs(words)
-        if dirs is not None:
-            print("\n".join(["commit"] + dirs))
+        found = commit_target(words, base)
+        if found:
+            print(found[0] + "\t" + ("all" if found[1] else ""))
             break
+        if len(words) == 2 and words[0] == "cd" and t != "|":
+            base = os.path.join(base, words[1])
         words = []
     else:
         words.append(t)
@@ -90,20 +121,19 @@ PY
 )
 
 [ -n "$TARGET" ] || exit 0
-
-# Each -C is taken relative to the one before it, as git takes them.
-while IFS= read -r dir; do
-  [ "$dir" = "commit" ] && continue
-  cd "$dir" 2>/dev/null || exit 0
-done <<EOF
-$TARGET
-EOF
+ALL="${TARGET##*	}"
+cd "${TARGET%	*}" 2>/dev/null || exit 0
 
 ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 cd "$ROOT" || exit 0
 
 # Staged Ruby files — the commit is about to capture exactly these.
 RB_LIST=$(git diff --cached --name-only --diff-filter=ACM -- '*.rb' 2>/dev/null)
+# `-a` commits the tree's tracked edits as well, so those are in it too.
+if [ -n "$ALL" ]; then
+  RB_LIST=$(printf '%s\n%s\n' "$RB_LIST" \
+    "$(git diff --name-only --diff-filter=M -- '*.rb' 2>/dev/null)" | sed '/^$/d' | sort -u)
+fi
 [ -n "$RB_LIST" ] || exit 0
 
 # --- Which app gates each file -------------------------------------------------
@@ -198,9 +228,8 @@ while IFS= read -r app; do
   # Never empty: every app listed here owns at least one row, which is what
   # keeps "${RB_FILES[@]}" clear of bash 3.2's `set -u` trap below.
   RB_FILES=()
-  STAGED=()
   while IFS='	' read -r dir f; do
-    [ "$dir" = "$app" ] && RB_FILES+=("${f#"$app"/}") && STAGED+=("$f")
+    [ "$dir" = "$app" ] && RB_FILES+=("${f#"$app"/}")
   done <<EOF
 $GATED
 EOF
@@ -208,19 +237,18 @@ EOF
   # The list above is the commit's, but both tools read files from disk. Where
   # what they would read has unstaged edits, they would judge content the
   # commit does not contain — so refuse, and touch neither index nor tree.
-  # Brakeman reads the whole app, so when it runs every tracked Ruby file in
-  # the app counts; untracked files are in no commit, and counting them would
-  # block every commit made beside a scratch file.
+  # Brakeman reads the whole app — templates and config as well as Ruby — so
+  # when it runs any tracked edit in the app counts; untracked files are in no
+  # commit, and counting them would block every commit made beside a scratch
+  # file. A `-a` commit takes the tracked edits with it, so there is nothing
+  # to refuse.
   BRAKEMAN=""
   printf '%s\n' "${RB_FILES[@]}" | grep -q '^app/' && BRAKEMAN=1
-  if [ -n "$BRAKEMAN" ]; then
-    if [ "$app" = "." ]; then scope=('*.rb'); else scope=("$app/*.rb"); fi
-  else
-    scope=("${STAGED[@]}")
-  fi
-  UNSTAGED=$(git diff --name-only -- "${scope[@]}" 2>/dev/null)
-  if [ -n "$UNSTAGED" ]; then
-    FAILURES+="Unstaged edits to Ruby the gates would read${where}:
+  if [ -z "$ALL" ]; then
+    if [ -n "$BRAKEMAN" ]; then scope=(.); else scope=("${RB_FILES[@]}"); fi
+    UNSTAGED=$(cd "$app" && git diff --name-only -- "${scope[@]}" 2>/dev/null)
+    if [ -n "$UNSTAGED" ]; then
+      FAILURES+="Unstaged edits to files the gates would read${where}:
 
 $(printf '%s\n' "$UNSTAGED" | sed 's/^/  /')
 
@@ -229,7 +257,8 @@ commit does not contain. Stage those edits with \`git add\`, or set them aside
 with \`git stash push --keep-index\`, then retry the commit.
 
 "
-    continue
+      continue
+    fi
   fi
 
   # --- RuboCop, scoped to what's being committed ------------------------------

@@ -100,9 +100,13 @@ hook() { # command
 }
 
 # The same, from a directory other than the repository the command names.
-hook_from() { # dir command
+# A third argument is the `cwd` Claude Code reports for the Bash call.
+hook_from() { # dir command [cwd]
   local input
-  input="$(python3 -c 'import json,sys; print(json.dumps({"tool_name":"Bash","tool_input":{"command":sys.argv[1]}}))' "$2")"
+  input="$(python3 -c 'import json,sys
+d = {"tool_name":"Bash","tool_input":{"command":sys.argv[1]}}
+if len(sys.argv) > 2: d["cwd"] = sys.argv[2]
+print(json.dumps(d))' "$2" ${3+"$3"})"
   OUT="$(cd "$1" && printf '%s' "$input" \
     | PATH="$SANDBOX/bin:$PATH" STUB_LOG="$LOG" bash "$HOOK" 2>"$SANDBOX/err")"
   STATUS=$?
@@ -306,6 +310,29 @@ STUB_FAIL="rubocop" hook "git status && git -c core.hooksPath=/dev/null commit -
 assert_eq "$STATUS" 2 "the commit is blocked"
 end_sandbox
 
+new_sandbox "the Bash call's cwd is where the commit runs"
+gated_gemfile .
+stage app/models/user.rb
+STUB_FAIL="rubocop" hook_from "$SANDBOX" "git commit -m 'Add user'" "$REPO"
+assert_eq "$STATUS" 2 "the repository is the one the Bash call stands in"
+end_sandbox
+
+new_sandbox "a cd before the commit moves where it runs"
+gated_gemfile .
+stage app/models/user.rb
+STUB_FAIL="rubocop" hook_from "$SANDBOX" "cd repo && git commit -m 'Add user'"
+assert_eq "$STATUS" 2 "the commit is gated in the directory cd named"
+end_sandbox
+
+new_sandbox "a directory named commit is a -C argument, not the subcommand"
+mkdir -p "$SANDBOX/commit"
+git init -q "$SANDBOX/commit"
+gated_gemfile .
+stage app/models/user.rb
+hook_from "$SANDBOX" "git -C commit status"
+assert_eq "$STATUS$(cat "$LOG")" "0" "git -C commit status is not a commit"
+end_sandbox
+
 new_sandbox "words that only look like a commit are not one"
 gated_gemfile .
 stage app/models/user.rb
@@ -349,6 +376,37 @@ hook "git commit -m 'Add user'"
 assert_eq "$STATUS" 2 "the commit is blocked"
 assert_has "$ERR" "app/models/account.rb" "the block names the unstaged file"
 assert_lacks "$(cat "$LOG")" "brakeman" "Brakeman did not judge the working tree"
+end_sandbox
+
+new_sandbox "an unstaged template edit is refused when Brakeman runs"
+gated_gemfile .
+stage app/models/user.rb
+mkdir -p "$REPO/app/views"; echo "<p>hi</p>" > "$REPO/app/views/show.html.erb"
+git -C "$REPO" add app/views/show.html.erb; git -C "$REPO" commit -qm view --only app/views/show.html.erb
+echo "<%= raw params[:x] %>" >> "$REPO/app/views/show.html.erb"
+hook "git commit -m 'Add user'"
+assert_eq "$STATUS" 2 "the commit is blocked"
+assert_has "$ERR" "app/views/show.html.erb" "the block names the template"
+end_sandbox
+
+new_sandbox "git commit -a takes the tracked edits, so it is gated, not refused"
+gated_gemfile .
+stage lib/user.rb
+git -C "$REPO" commit -qm user
+echo "# edited" >> "$REPO/lib/user.rb"
+hook "git commit -am 'Edit user'"
+assert_eq "$STATUS" 0 "it is not refused"
+assert_has "$(cat "$LOG")" "rubocop @ $REPO : --force-exclusion lib/user.rb" \
+  "the edited file is linted, though nothing was staged"
+end_sandbox
+
+new_sandbox "git commit -m with a message containing a is not -a"
+gated_gemfile .
+stage lib/user.rb lib/other.rb
+git -C "$REPO" commit -qm other --only lib/other.rb
+echo "# unstaged" >> "$REPO/lib/user.rb"
+hook "git commit -m all"
+assert_eq "$STATUS" 2 "the partially staged file is still refused"
 end_sandbox
 
 new_sandbox "an unstaged edit outside what is gated does not block"

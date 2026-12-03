@@ -7,12 +7,17 @@ gated by the nearest `Gemfile` above it that carries both tools, with the tools
 run from that app's directory. A Rails app nested below the repository root is
 therefore gated like one at the root. Kill switch: `export SKIP_RAILS_GATES=1`.
 
-A commit is recognised however it is spelled — `git -C <dir> commit` and
-`git -c <key>=<value> commit` included — and gated in the repository it targets.
+A commit is recognised past Git's global options — `git -C <dir> commit`,
+`git -c <key>=<value> commit` — and gated in the repository it runs in: the Bash
+call's directory, moved by any `cd` earlier in the same command and by each
+`-C`. A command that hides `git` behind another program (`bash -c`, `env`, an
+alias) is not recognised. `git commit -a` is gated on the edits it takes as
+well as what was staged.
+
 The tools read files from disk, so where what they would read has unstaged
 edits, the hook blocks rather than judge content the commit does not contain,
-and says which files: RuboCop's staged files, or every tracked Ruby file in the
-app when Brakeman runs. Stage the edits or `git stash push --keep-index`, then
+and says which files: RuboCop's staged files, or any tracked file in the app
+when Brakeman runs. Stage the edits or `git stash push --keep-index`, then
 retry; the hook never touches the index or the working tree.
 
 A skipped gate looks exactly like a passing one, so where a commit stages Ruby in
