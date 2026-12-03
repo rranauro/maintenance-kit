@@ -96,9 +96,18 @@ stage() { # path...
 
 # Runs the hook as Claude Code would on a Bash call. Sets STATUS, OUT, ERR.
 hook() { # command
+  hook_from "$REPO" "$1"
+}
+
+# The same, from a directory other than the repository the command names.
+# A third argument is the `cwd` Claude Code reports for the Bash call.
+hook_from() { # dir command [cwd]
   local input
-  input="$(python3 -c 'import json,sys; print(json.dumps({"tool_name":"Bash","tool_input":{"command":sys.argv[1]}}))' "$1")"
-  OUT="$(cd "$REPO" && printf '%s' "$input" \
+  input="$(python3 -c 'import json,sys
+d = {"tool_name":"Bash","tool_input":{"command":sys.argv[1]}}
+if len(sys.argv) > 2: d["cwd"] = sys.argv[2]
+print(json.dumps(d))' "$2" ${3+"$3"})"
+  OUT="$(cd "$1" && printf '%s' "$input" \
     | PATH="$SANDBOX/bin:$PATH" STUB_LOG="$LOG" bash "$HOOK" 2>"$SANDBOX/err")"
   STATUS=$?
   ERR="$(cat "$SANDBOX/err")"
@@ -263,6 +272,235 @@ gated_gemfile .
 stage app/models/user.rb
 SKIP_RAILS_GATES=1 hook "git status"
 assert_eq "$STATUS$OUT$ERR" "0" "nothing happens"
+end_sandbox
+
+# ========================================================================
+# AC · A `git commit` preceded by Git's global options is gated, against the
+#      repository the command actually targets.
+# ========================================================================
+
+new_sandbox "git -C <repo> commit is gated in that repository"
+gated_gemfile apps/web
+stage apps/web/app/models/user.rb
+STUB_FAIL="rubocop" hook_from "$SANDBOX" "git -C repo commit -m 'Add user'"
+assert_eq "$STATUS" 2 "the commit is blocked"
+assert_has "$(cat "$LOG")" "rubocop @ $REPO/apps/web : --force-exclusion app/models/user.rb" \
+  "RuboCop runs in the app of the repository -C names"
+end_sandbox
+
+new_sandbox "stacked -C options resolve as git resolves them"
+gated_gemfile .
+stage app/models/user.rb
+hook_from "$SANDBOX" "git -C . -C repo commit -m 'Add user'"
+assert_has "$(cat "$LOG")" "rubocop @ $REPO : --force-exclusion app/models/user.rb" \
+  "the second -C is taken relative to the first"
+end_sandbox
+
+new_sandbox "git -c key=value commit is gated"
+gated_gemfile .
+stage app/models/user.rb
+STUB_FAIL="rubocop" hook "git -c user.name=Test --no-pager commit -m 'Add user'"
+assert_eq "$STATUS" 2 "the commit is blocked"
+end_sandbox
+
+new_sandbox "a commit after other commands is gated"
+gated_gemfile .
+stage app/models/user.rb
+STUB_FAIL="rubocop" hook "git status && git -c core.hooksPath=/dev/null commit -m 'Add user'"
+assert_eq "$STATUS" 2 "the commit is blocked"
+end_sandbox
+
+new_sandbox "the Bash call's cwd is where the commit runs"
+gated_gemfile .
+stage app/models/user.rb
+STUB_FAIL="rubocop" hook_from "$SANDBOX" "git commit -m 'Add user'" "$REPO"
+assert_eq "$STATUS" 2 "the repository is the one the Bash call stands in"
+end_sandbox
+
+new_sandbox "a cd before the commit moves where it runs"
+gated_gemfile .
+stage app/models/user.rb
+STUB_FAIL="rubocop" hook_from "$SANDBOX" "cd repo && git commit -m 'Add user'"
+assert_eq "$STATUS" 2 "the commit is gated in the directory cd named"
+end_sandbox
+
+new_sandbox "a directory named commit is a -C argument, not the subcommand"
+mkdir -p "$SANDBOX/commit"
+git init -q "$SANDBOX/commit"
+gated_gemfile .
+stage app/models/user.rb
+hook_from "$SANDBOX" "git -C commit status"
+assert_eq "$STATUS$(cat "$LOG")" "0" "git -C commit status is not a commit"
+end_sandbox
+
+new_sandbox "words that only look like a commit are not one"
+gated_gemfile .
+stage app/models/user.rb
+for cmd in "git commit-tree HEAD^{tree}" "git log --grep commit" "echo git commit" "git -C . status"; do
+  STUB_FAIL="rubocop" hook "$cmd"
+  assert_eq "$STATUS" 0 "'$cmd' is not gated"
+done
+assert_eq "$(cat "$LOG")" "" "and nothing ran"
+end_sandbox
+
+new_sandbox "a command the hook cannot parse is still gated"
+gated_gemfile .
+stage app/models/user.rb
+STUB_FAIL="rubocop" hook "git commit -m \"unbalanced"
+assert_eq "$STATUS" 2 "an unparseable commit falls back to being gated"
+end_sandbox
+
+new_sandbox "an attached -C is followed"
+gated_gemfile .
+stage app/models/user.rb
+STUB_FAIL="rubocop" hook_from "$SANDBOX" "git -Crepo commit -m 'Add user'"
+assert_eq "$STATUS" 2 "git -Crepo commit is gated in repo"
+end_sandbox
+
+new_sandbox "--git-dir and --work-tree choose the repository"
+gated_gemfile .
+stage app/models/user.rb
+STUB_FAIL="rubocop" hook_from "$SANDBOX" "git --git-dir=repo/.git --work-tree repo commit -m 'Add user'"
+assert_eq "$STATUS" 2 "the commit is gated in the repository they name"
+end_sandbox
+
+new_sandbox "a commit on a later line is gated"
+gated_gemfile .
+stage app/models/user.rb
+STUB_FAIL="rubocop" hook "git status
+git commit -m 'Add user'"
+assert_eq "$STATUS" 2 "a newline separates commands"
+end_sandbox
+
+new_sandbox "a newline inside a quoted message is not a separator"
+gated_gemfile .
+stage app/models/user.rb
+STUB_FAIL="rubocop" hook "git commit -m 'Add user
+
+git status'"
+assert_eq "$STATUS" 2 "the commit is still found"
+end_sandbox
+
+new_sandbox "~ and variables in a path are expanded"
+gated_gemfile .
+stage app/models/user.rb
+STUB_FAIL="rubocop" HOME="$SANDBOX" hook_from / "git -C ~/repo commit -m 'Add user'"
+assert_eq "$STATUS" 2 "~ resolves to HOME"
+STUB_FAIL="rubocop" REPO_DIR="$REPO" hook_from / 'cd "$REPO_DIR" && git commit -m x'
+assert_eq "$STATUS" 2 "a variable resolves from the environment"
+end_sandbox
+
+new_sandbox "every commit in the command is gated"
+gated_gemfile .
+mkdir -p "$SANDBOX/docs"; git init -q "$SANDBOX/docs"
+stage app/models/user.rb
+STUB_FAIL="rubocop" hook_from "$SANDBOX" "git -C docs commit -m d && git -C repo commit -m r"
+assert_eq "$STATUS" 2 "the second commit's offense blocks the call"
+end_sandbox
+
+new_sandbox "a cd that may not have run does not move the commit"
+gated_gemfile .
+stage app/models/user.rb
+STUB_FAIL="rubocop" hook "cd /nonexistent || git commit -m 'Add user'"
+assert_eq "$STATUS" 2 "after ||, the commit runs where the call stands"
+STUB_FAIL="rubocop" hook "(cd /tmp; true); git commit -m 'Add user'"
+assert_eq "$STATUS" 2 "a subshell's cd does not outlive it"
+end_sandbox
+
+new_sandbox "cd -- dir is a cd"
+gated_gemfile .
+stage app/models/user.rb
+STUB_FAIL="rubocop" hook_from "$SANDBOX" "cd -- repo && git commit -m 'Add user'"
+assert_eq "$STATUS" 2 "the commit is gated in repo"
+end_sandbox
+
+new_sandbox "a directory that cannot be entered is said, not silently passed"
+gated_gemfile .
+stage app/models/user.rb
+hook "git -C /nonexistent commit -m x"
+assert_eq "$STATUS" 0 "git itself will fail there, so the call is not blocked"
+assert_has "$(notice)" "/nonexistent" "but the person is told the gate did not run"
+end_sandbox
+
+# ========================================================================
+# AC · The gates judge what the commit contains, or refuse when staged and
+#      working-tree Ruby differ — without discarding unstaged changes.
+# ========================================================================
+
+new_sandbox "a partially staged Ruby file is refused, not judged"
+gated_gemfile .
+stage lib/user.rb
+echo "# unstaged edit" >> "$REPO/lib/user.rb"
+hook "git commit -m 'Add user'"
+assert_eq "$STATUS" 2 "the commit is blocked"
+assert_has "$ERR" "lib/user.rb" "the block names the file"
+assert_has "$ERR" "Unstaged edits" "and says why"
+assert_eq "$(cat "$LOG")" "" "no tool judged the working tree"
+assert_has "$(git -C "$REPO" diff)" "# unstaged edit" "the unstaged edit is kept"
+end_sandbox
+
+new_sandbox "an unstaged edit elsewhere in the app is refused when Brakeman runs"
+gated_gemfile .
+stage app/models/user.rb app/models/account.rb
+git -C "$REPO" commit -qm "accounts" --only app/models/account.rb
+echo "# unstaged edit" >> "$REPO/app/models/account.rb"
+hook "git commit -m 'Add user'"
+assert_eq "$STATUS" 2 "the commit is blocked"
+assert_has "$ERR" "app/models/account.rb" "the block names the unstaged file"
+assert_lacks "$(cat "$LOG")" "brakeman" "Brakeman did not judge the working tree"
+end_sandbox
+
+new_sandbox "an unstaged template edit is refused when Brakeman runs"
+gated_gemfile .
+stage app/models/user.rb
+mkdir -p "$REPO/app/views"; echo "<p>hi</p>" > "$REPO/app/views/show.html.erb"
+git -C "$REPO" add app/views/show.html.erb; git -C "$REPO" commit -qm view --only app/views/show.html.erb
+echo "<%= raw params[:x] %>" >> "$REPO/app/views/show.html.erb"
+hook "git commit -m 'Add user'"
+assert_eq "$STATUS" 2 "the commit is blocked"
+assert_has "$ERR" "app/views/show.html.erb" "the block names the template"
+end_sandbox
+
+new_sandbox "git commit -a takes the tracked edits, so it is gated, not refused"
+gated_gemfile .
+stage lib/user.rb
+git -C "$REPO" commit -qm user
+echo "# edited" >> "$REPO/lib/user.rb"
+hook "git commit -am 'Edit user'"
+assert_eq "$STATUS" 0 "it is not refused"
+assert_has "$(cat "$LOG")" "rubocop @ $REPO : --force-exclusion lib/user.rb" \
+  "the edited file is linted, though nothing was staged"
+end_sandbox
+
+new_sandbox "git commit -m with a message containing a is not -a"
+gated_gemfile .
+stage lib/user.rb lib/other.rb
+git -C "$REPO" commit -qm other --only lib/other.rb
+echo "# unstaged" >> "$REPO/lib/user.rb"
+hook "git commit -m all"
+assert_eq "$STATUS" 2 "the partially staged file is still refused"
+end_sandbox
+
+new_sandbox "values that only look like -a are not -a"
+gated_gemfile .
+stage lib/user.rb lib/other.rb
+git -C "$REPO" commit -qm other --only lib/other.rb
+echo "# unstaged" >> "$REPO/lib/user.rb"
+for cmd in "git commit -uall -m x" "git commit -qm '-a'" "git commit -S -m x"; do
+  hook "$cmd"
+  assert_eq "$STATUS" 2 "'$cmd' still refuses the partly staged file"
+done
+end_sandbox
+
+new_sandbox "an unstaged edit outside what is gated does not block"
+gated_gemfile .
+stage lib/user.rb lib/other.rb
+git -C "$REPO" commit -qm "other" --only lib/other.rb
+echo "# unstaged edit" >> "$REPO/lib/other.rb"
+echo "puts 1" > "$REPO/app_scratch.rb"
+hook "git commit -m 'Add user'"
+assert_eq "$STATUS" 0 "RuboCop alone, on a fully staged file, passes"
+assert_has "$(cat "$LOG")" "rubocop @ $REPO : --force-exclusion lib/user.rb" "and it ran"
 end_sandbox
 
 # --- summary ------------------------------------------------------------
