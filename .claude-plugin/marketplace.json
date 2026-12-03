@@ -1,0 +1,19 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "maintenance-kit",
+  "description": "Periodic repo-maintenance passes for Claude Code, installed alongside claude-kit. The README lists what it carries.",
+  "owner": {
+    "name": "Ron Ranauro"
+  },
+  "plugins": [
+    {
+      "name": "maintenance",
+      "description": "Periodic repo-maintenance passes for Claude Code, installed alongside claude-kit. The README lists what it carries.",
+      "author": {
+        "name": "Ron Ranauro"
+      },
+      "category": "workflow",
+      "source": "./plugins/maintenance"
+    }
+  ]
+}

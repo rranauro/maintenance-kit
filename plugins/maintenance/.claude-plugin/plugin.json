@@ -1,0 +1,8 @@
+{
+  "name": "maintenance",
+  "description": "Periodic repo-maintenance passes for Claude Code, installed alongside claude-kit. The README lists what it carries.",
+  "author": {
+    "name": "Ron Ranauro"
+  },
+  "license": "MIT"
+}
